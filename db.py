@@ -57,15 +57,22 @@ _LEGACY_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("segments", "inference_run_id INTEGER"),
     ("segments", "evidence_json TEXT"),
     ("segments", "source_key TEXT"),
+    ("segments", "path_source TEXT"),
     ("fix_proposals", "engine_version TEXT"),
     ("fix_proposals", "inference_run_id INTEGER"),
     ("fix_proposals", "evidence_json TEXT"),
     ("fix_proposals", "decision_key TEXT"),
+    ("fix_proposals", "reject_reason TEXT"),
+    ("fix_proposals", "reject_note TEXT"),
+    ("user_decisions", "reject_reason TEXT"),
+    ("user_decisions", "reject_note TEXT"),
     ("poi_reviews", "photo_urls TEXT"),
     ("poi_reviews", "photo_count INTEGER DEFAULT 0"),
     ("trips", "summary_markdown TEXT"),
     ("photos", "blur_score REAL"),
     ("photos", "ocr_text TEXT"),
+    ("photos", "camera_model TEXT"),
+    ("photos", "provenance TEXT"),
 )
 
 # Redundant duplicate or strict-prefix indexes superseded by composite indexes

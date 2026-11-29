@@ -7,20 +7,22 @@ import sqlite3
 import os
 import sys
 
+from db import get_db_connection
+from enrichment.place_aggregates import recompute_place_aggregates, relink_place_references
+
 DEFAULT_DB_PATH = "timeline_viewer.db"
 
 def deduplicate_places_and_segments(db_path: str = DEFAULT_DB_PATH):
     print("🚀 Starting Places Catalog Deduplication...")
-    conn = sqlite3.connect(db_path, timeout=60.0)
-    conn.row_factory = sqlite3.Row
+    conn = get_db_connection(db_path)
     c = conn.cursor()
 
-    # 1. Deduplicate places sharing same name and approximate coordinates (within ~50m)
+    # 1. Deduplicate places sharing same name and very close coordinates (within ~11m, round(..., 4))
     c.execute("""
-    SELECT name, round(latitude, 3) as lat_r, round(longitude, 3) as lng_r, count(*) as cnt, group_concat(place_id) as pids
+    SELECT name, round(latitude, 4) as lat_r, round(longitude, 4) as lng_r, count(*) as cnt, group_concat(place_id) as pids
     FROM places
-    WHERE name IS NOT NULL AND name != '' AND name != 'Saved Location'
-    GROUP BY name, round(latitude, 3), round(longitude, 3)
+    WHERE name IS NOT NULL AND name != '' AND name NOT IN ('Saved Location', 'Location', 'Home', 'Work', 'Verified Place')
+    GROUP BY name, round(latitude, 4), round(longitude, 4)
     HAVING count(*) > 1;
     """)
     dup_groups = [dict(r) for r in c.fetchall()]
@@ -37,29 +39,21 @@ def deduplicate_places_and_segments(db_path: str = DEFAULT_DB_PATH):
 
         other_pids = [p for p in pid_list if p != canonical_pid]
         for op in other_pids:
-            # Re-link segments to canonical place_id
-            c.execute("UPDATE segments SET place_id = ? WHERE place_id = ?;", (canonical_pid, op))
-            # Delete duplicate place
-            c.execute("DELETE FROM places WHERE place_id = ?;", (op,))
+            # Atomically migrate all references across segments, poi_reviews, photos, raw_source_segments, place_aliases
+            relink_place_references(conn, op, canonical_pid, delete_old=True)
             merged_count += 1
 
-    # 2. Recalculate true visit_count for all places
-    c.execute("""
-    UPDATE places
-    SET visit_count = (
-        SELECT count(*)
-        FROM segments s
-        WHERE s.place_id = places.place_id
-    );
-    """)
+    # 2. Recalculate true visit_count & visit aggregates for all places
+    recompute_place_aggregates(conn)
 
-    # 3. Clean up exact duplicate flight airport insertions (if applied multiple times on same flight)
+    # 3. Clean up exact duplicate non-user-edited segments sharing identical key + place_id + hierarchy_level
     c.execute("""
     DELETE FROM segments
-    WHERE id NOT IN (
+    WHERE source NOT IN ('USER_MANUAL', 'USER_EDIT')
+      AND id NOT IN (
         SELECT min(id)
         FROM segments
-        GROUP BY date, start_ts, end_ts, place_name, segment_type
+        GROUP BY date, start_ts, end_ts, COALESCE(place_id, ''), COALESCE(activity_type, ''), segment_type, hierarchy_level
     );
     """)
     deleted_dup_segs = c.rowcount

@@ -38,16 +38,24 @@ def get_timezone_name(lat: Optional[float], lng: Optional[float]) -> str:
     if 105.0 <= lng <= 115.0 and -8.5 <= lat <= -5.5:
         return "Asia/Jakarta"
 
-    # 5. United Kingdom / Ireland / Portugal
+    # 5. United Kingdom / Ireland / Portugal / Iceland
+    if -25.0 <= lng <= -13.0 and 63.0 <= lat <= 67.0:
+        return "Atlantic/Reykjavik"
     if -11.0 <= lng <= 2.0 and 49.0 <= lat <= 61.0:
         return "Europe/London"
+    if -10.0 <= lng <= -6.0 and 36.5 <= lat <= 42.5:
+        return "Europe/Lisbon"
 
-    # 6. Central Western Europe (Switzerland, France, Germany, Spain, Italy, Austria)
-    if -9.5 <= lng <= 25.0 and 36.0 <= lat <= 56.0:
+    # 6. Central & Northern Western Europe (Switzerland, France, Germany, Spain, Italy, Austria, Nordics)
+    if -9.5 <= lng <= 25.0 and 36.0 <= lat <= 71.0:
         return "Europe/Paris"
 
-    # 7. United States & Canada
-    if -168.0 <= lng <= -50.0 and 24.0 <= lat <= 72.0:
+    # 6b. Eastern Europe / Greece
+    if 19.0 <= lng <= 30.0 and 34.5 <= lat <= 45.0:
+        return "Europe/Athens"
+
+    # 7. United States, Canada & Mexico
+    if -168.0 <= lng <= -50.0 and 14.0 <= lat <= 72.0:
         # Hawaii
         if -161.0 <= lng <= -154.0 and 18.0 <= lat <= 23.0:
             return "Pacific/Honolulu"
@@ -62,12 +70,25 @@ def get_timezone_name(lat: Optional[float], lng: Optional[float]) -> str:
             if 31.3 <= lat <= 37.0 and -114.8 <= lng <= -109.0:
                 return "America/Phoenix"
             return "America/Denver"
-        # Central (Texas, Illinois, Tennessee, Minnesota, Missouri, Louisiana)
+        # Central (Texas, Illinois, Tennessee, Minnesota, Missouri, Louisiana, Mexico City)
         if -103.0 < lng <= -86.5:
             return "America/Chicago"
-        # Eastern (New York, Massachusetts, DC, Florida, Pennsylvania, Georgia)
+        # Eastern (New York, Massachusetts, DC, Florida, Pennsylvania, Georgia, Caribbean)
         if -86.5 < lng <= -65.0:
             return "America/New_York"
+        # Atlantic (Puerto Rico, Nova Scotia)
+        if -68.0 <= lng <= -59.0 and 17.0 <= lat <= 48.0:
+            return "America/Puerto_Rico"
+
+    # 7b. South America (Galapagos, Peru/Ecuador/Colombia, Argentina/Patagonia, Brazil)
+    if -92.5 <= lng <= -88.5 and -2.0 <= lat <= 2.0:
+        return "Pacific/Galapagos"
+    if -82.0 <= lng <= -68.0 and -19.0 <= lat <= 13.0:
+        return "America/Lima"
+    if -76.0 <= lng <= -53.0 and -56.0 <= lat <= -21.0:
+        return "America/Argentina/Buenos_Aires"
+    if -53.0 < lng <= -34.0 and -34.0 <= lat <= 5.0:
+        return "America/Sao_Paulo"
 
     # 8. India
     if 68.0 <= lng <= 90.0 and 8.0 <= lat <= 35.0:
@@ -101,6 +122,25 @@ def get_timezone_offset_hours(lat: Optional[float], lng: Optional[float], timest
     return 0.0
 
 
+def to_local_iso(
+    lat: Optional[float],
+    lng: Optional[float],
+    ts: Optional[float],
+    fallback: str = "",
+) -> str:
+    """Converts epoch `ts` to an ISO-8601 string in the true local timezone of `(lat, lng)`."""
+    if ts is None or lat is None or lng is None:
+        return fallback
+    tz_name = get_timezone_name(lat, lng)
+    if tz_name == "UTC":
+        return fallback
+    try:
+        tz = zoneinfo.ZoneInfo(tz_name)
+        return datetime.datetime.fromtimestamp(float(ts), tz=tz).isoformat(timespec="seconds")
+    except Exception:
+        return fallback
+
+
 def format_local_time_strings(
     lat: Optional[float], lng: Optional[float],
     start_ts: Optional[float], end_ts: Optional[float],
@@ -109,8 +149,8 @@ def format_local_time_strings(
 ) -> Tuple[str, str, str]:
     """
     Returns (local_start_time_str, local_end_time_str, tz_offset_str).
-    Accurately converts start_time using origin timezone and end_time using destination timezone
-    for cross-timezone movements (e.g. flights from Nashville CDT to NYC EDT).
+    Always converts epoch timestamps using true origin/destination IANA timezones
+    from `(lat, lng)` rather than trusting stale phone-home export offsets.
     """
     # 1. Start Time (Origin Timezone)
     tz_name1 = get_timezone_name(lat, lng)
@@ -120,22 +160,20 @@ def format_local_time_strings(
     except Exception:
         tz1 = datetime.timezone.utc
 
-    has_local_offset_1 = False
-    if fallback_start and len(fallback_start) >= 19:
-        tail = fallback_start[19:]
-        if ("+" in tail or "-" in tail) and not ("+00:00" in tail or "-00:00" in tail or "Z" in tail):
-            has_local_offset_1 = True
-
-    if has_local_offset_1:
+    if start_ts is not None and lat is not None and lng is not None and tz_name1 != "UTC":
+        dt1 = datetime.datetime.fromtimestamp(float(start_ts), tz=tz1)
+        t1_str = dt1.strftime("%H:%M")
+        tz_str = dt1.strftime("%Z (UTC%z)")
+    elif fallback_start and len(fallback_start) >= 16:
         t1_str = fallback_start[11:16]
         tz_offset_raw = fallback_start[19:25] if len(fallback_start) >= 25 else ""
         tz_str = f"UTC{tz_offset_raw}" if tz_offset_raw else "UTC"
-    elif start_ts:
-        dt1 = datetime.datetime.fromtimestamp(start_ts, tz=tz1)
+    elif start_ts is not None:
+        dt1 = datetime.datetime.fromtimestamp(float(start_ts), tz=tz1)
         t1_str = dt1.strftime("%H:%M")
         tz_str = dt1.strftime("%Z (UTC%z)")
     else:
-        t1_str = fallback_start[11:16] if fallback_start and len(fallback_start) >= 16 else "--:--"
+        t1_str = "--:--"
         tz_str = "UTC"
 
     # 2. End Time (Destination Timezone for flights/movements)
@@ -148,19 +186,14 @@ def format_local_time_strings(
     except Exception:
         tz2 = datetime.timezone.utc
 
-    has_local_offset_2 = False
-    if fallback_end and len(fallback_end) >= 19:
-        tail = fallback_end[19:]
-        if ("+" in tail or "-" in tail) and not ("+00:00" in tail or "-00:00" in tail or "Z" in tail):
-            has_local_offset_2 = True
-
-    if tz_name1 == tz_name2 and has_local_offset_2:
-        t2_str = fallback_end[11:16]
-    elif end_ts:
-        dt2 = datetime.datetime.fromtimestamp(end_ts, tz=tz2)
+    if end_ts is not None and dest_lat is not None and dest_lng is not None and tz_name2 != "UTC":
+        dt2 = datetime.datetime.fromtimestamp(float(end_ts), tz=tz2)
         t2_str = dt2.strftime("%H:%M")
     elif fallback_end and len(fallback_end) >= 16:
         t2_str = fallback_end[11:16]
+    elif end_ts is not None:
+        dt2 = datetime.datetime.fromtimestamp(float(end_ts), tz=tz2)
+        t2_str = dt2.strftime("%H:%M")
     else:
         t2_str = "--:--"
 

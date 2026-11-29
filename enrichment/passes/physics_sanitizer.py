@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from breadcrumbs import haversine_distance
 from db import get_db_connection
 from enrichment.flight_airport_auditor import find_nearest_airport
+from enrichment.local_timezone import to_local_iso
 from enrichment.passes.common import ENGINE_VERSION
 
 
@@ -344,21 +345,30 @@ def sanitize_physics_and_polylines(engine: Any) -> Dict[str, int]:
                     (new_mode, ENGINE_VERSION, run_id, aid),
                 )
 
+        # Normalize Citi Bike dock durations while keeping end_time in exact sync with end_ts
         c.execute(
             """
-            UPDATE segments
-            SET end_ts = start_ts + 15.0,
-                duration_minutes = 0.25
+            SELECT id, start_ts, latitude, longitude, end_time
+            FROM segments
             WHERE segment_type = 'visit'
               AND source = 'citibike'
               AND ABS(duration_minutes - 0.25) > 0.05;
             """
         )
-        normalized_docks = int(c.rowcount or 0)
+        dock_rows = c.fetchall()
+        normalized_docks = 0
+        for dr in dock_rows:
+            new_et = float(dr["start_ts"]) + 15.0
+            new_et_iso = to_local_iso(dr["latitude"], dr["longitude"], new_et, dr["end_time"])
+            c.execute(
+                "UPDATE segments SET end_ts = ?, end_time = ?, duration_minutes = 0.25 WHERE id = ?;",
+                (new_et, new_et_iso, dr["id"]),
+            )
+            normalized_docks += 1
 
         c.execute(
             """
-            SELECT id, start_ts, end_ts, duration_minutes, place_name, source, latitude, longitude
+            SELECT id, start_ts, end_ts, start_time, end_time, duration_minutes, place_name, source, latitude, longitude
             FROM segments
             WHERE hierarchy_level = 0 AND segment_type = 'visit'
             ORDER BY start_ts ASC, end_ts ASC;
@@ -368,49 +378,75 @@ def sanitize_physics_and_polylines(engine: Any) -> Dict[str, int]:
         resolved_overlaps = 0
         for i in range(len(top_visits) - 1):
             v1 = top_visits[i]
+            if v1["source"] in ("USER_MANUAL", "USER_EDIT"):
+                continue
             for j in range(i + 1, min(i + 15, len(top_visits))):
                 v2 = top_visits[j]
                 if v2["start_ts"] >= v1["end_ts"]:
                     break
+                if v2["source"] in ("USER_MANUAL", "USER_EDIT"):
+                    continue
                 v1_dur = v1["end_ts"] - v1["start_ts"]
                 v2_dur = v2["end_ts"] - v2["start_ts"]
                 if v2_dur <= 180 and v1_dur > v2_dur:
-                    if v2["start_ts"] - v1["start_ts"] <= 60:
+                    if v2["start_ts"] - v1["start_ts"] <= 60 and (v1["end_ts"] - (v2["end_ts"] + 60.0)) >= 60.0:
                         new_v1_st = v2["end_ts"] + 60.0
+                        new_st_iso = to_local_iso(v1["latitude"], v1["longitude"], new_v1_st, v1["start_time"])
+                        nd = new_st_iso[:10]
                         c.execute(
-                            "UPDATE segments SET start_ts = ?, duration_minutes = ROUND((end_ts - ?) / 60.0, 2) WHERE id = ?;",
-                            (new_v1_st, new_v1_st, v1["id"]),
+                            "UPDATE segments SET start_ts = ?, start_time = ?, date = ?, year = ?, month = ?, day = ?, duration_minutes = ROUND((end_ts - ?) / 60.0, 2) WHERE id = ?;",
+                            (new_v1_st, new_st_iso, nd, int(nd[:4]), int(nd[5:7]), int(nd[8:10]), new_v1_st, v1["id"]),
                         )
                         v1["start_ts"] = new_v1_st
-                    elif v1["end_ts"] - v2["end_ts"] <= 60:
+                        v1["start_time"] = new_st_iso
+                    elif v1["end_ts"] - v2["end_ts"] <= 60 and ((v2["start_ts"] - 60.0) - v1["start_ts"]) >= 60.0:
                         new_v1_et = v2["start_ts"] - 60.0
+                        new_et_iso = to_local_iso(v1["latitude"], v1["longitude"], new_v1_et, v1["end_time"])
                         c.execute(
-                            "UPDATE segments SET end_ts = ?, duration_minutes = ROUND((? - start_ts) / 60.0, 2) WHERE id = ?;",
-                            (new_v1_et, new_v1_et, v1["id"]),
+                            "UPDATE segments SET end_ts = ?, end_time = ?, duration_minutes = ROUND((? - start_ts) / 60.0, 2) WHERE id = ?;",
+                            (new_v1_et, new_et_iso, new_v1_et, v1["id"]),
                         )
                         v1["end_ts"] = new_v1_et
+                        v1["end_time"] = new_et_iso
                     else:
-                        c.execute("UPDATE segments SET hierarchy_level = 1 WHERE id = ?;", (v2["id"],))
+                        c.execute(
+                            "UPDATE segments SET hierarchy_level = 1, parent_segment_id = ? WHERE id = ?;",
+                            (v1["id"], v2["id"]),
+                        )
                 else:
-                    new_v1_et = max(v1["start_ts"] + 60.0, v2["start_ts"] - 60.0)
-                    if new_v1_et < v2["start_ts"] and new_v1_et > v1["start_ts"]:
+                    # Only trim v1 if v2 overlaps the tail (never truncate a long v1 down to 1 min!)
+                    if v2["end_ts"] <= v1["end_ts"] and v1_dur > v2_dur * 2:
                         c.execute(
-                            "UPDATE segments SET end_ts = ?, duration_minutes = ROUND((? - start_ts) / 60.0, 2) WHERE id = ?;",
-                            (new_v1_et, new_v1_et, v1["id"]),
+                            "UPDATE segments SET hierarchy_level = 1, parent_segment_id = ? WHERE id = ?;",
+                            (v1["id"], v2["id"]),
                         )
-                        v1["end_ts"] = new_v1_et
                     else:
-                        c.execute("UPDATE segments SET hierarchy_level = 1 WHERE id = ?;", (v2["id"],))
+                        new_v1_et = max(v1["start_ts"] + 60.0, v2["start_ts"] - 60.0)
+                        if new_v1_et < v2["start_ts"] and new_v1_et > v1["start_ts"]:
+                            new_et_iso = to_local_iso(v1["latitude"], v1["longitude"], new_v1_et, v1["end_time"])
+                            c.execute(
+                                "UPDATE segments SET end_ts = ?, end_time = ?, duration_minutes = ROUND((? - start_ts) / 60.0, 2) WHERE id = ?;",
+                                (new_v1_et, new_et_iso, new_v1_et, v1["id"]),
+                            )
+                            v1["end_ts"] = new_v1_et
+                            v1["end_time"] = new_et_iso
+                        else:
+                            c.execute(
+                                "UPDATE segments SET hierarchy_level = 1, parent_segment_id = ? WHERE id = ?;",
+                                (v1["id"], v2["id"]),
+                            )
                 resolved_overlaps += 1
 
         c.execute(
             """
             SELECT s1.id, s2.id, s1.start_ts, s1.end_ts, s2.start_ts, s2.end_ts,
-                   s1.latitude, s1.longitude, s2.latitude, s2.longitude
+                   s1.latitude, s1.longitude, s2.latitude, s2.longitude, s1.end_time, s2.start_time
             FROM segments s1
             JOIN segments s2 ON s1.date = s2.date AND s2.start_ts >= s1.end_ts AND s2.start_ts <= (s1.end_ts + 30)
             WHERE s1.hierarchy_level = 0 AND s2.hierarchy_level = 0
               AND s1.segment_type = 'visit' AND s2.segment_type = 'visit'
+              AND s1.source NOT IN ('USER_MANUAL', 'USER_EDIT')
+              AND s2.source NOT IN ('USER_MANUAL', 'USER_EDIT')
               AND s1.latitude IS NOT NULL AND s1.longitude IS NOT NULL
               AND s2.latitude IS NOT NULL AND s2.longitude IS NOT NULL
               AND (s1.engine_version = '2.0.0' OR s2.engine_version = '2.0.0');
@@ -418,20 +454,23 @@ def sanitize_physics_and_polylines(engine: Any) -> Dict[str, int]:
         )
         buffered_jumps = 0
         for row in c.fetchall():
-            id1, id2, st1, et1, st2, et2, lat1, lng1, lat2, lng2 = row
+            id1, id2, st1, et1, st2, et2, lat1, lng1, lat2, lng2, et1_iso, st2_iso = row
             if haversine_distance(float(lat1), float(lng1), float(lat2), float(lng2)) > 500.0:
-                if (et1 - st1) >= 180.0:
+                if (et1 - st1) >= 180.0 and (st2 - 60.0) > st1:
                     new_et1 = st2 - 60.0
+                    new_et1_iso = to_local_iso(float(lat1), float(lng1), new_et1, et1_iso)
                     c.execute(
-                        "UPDATE segments SET end_ts = ?, duration_minutes = ROUND((? - start_ts) / 60.0, 2) WHERE id = ?;",
-                        (new_et1, new_et1, id1),
+                        "UPDATE segments SET end_ts = ?, end_time = ?, duration_minutes = ROUND((? - start_ts) / 60.0, 2) WHERE id = ?;",
+                        (new_et1, new_et1_iso, new_et1, id1),
                     )
                     buffered_jumps += 1
-                elif (et2 - st2) >= 180.0:
+                elif (et2 - st2) >= 180.0 and (et1 + 60.0) < et2:
                     new_st2 = et1 + 60.0
+                    new_st2_iso = to_local_iso(float(lat2), float(lng2), new_st2, st2_iso)
+                    nd = new_st2_iso[:10]
                     c.execute(
-                        "UPDATE segments SET start_ts = ?, duration_minutes = ROUND((end_ts - ?) / 60.0, 2) WHERE id = ?;",
-                        (new_st2, new_st2, id2),
+                        "UPDATE segments SET start_ts = ?, start_time = ?, date = ?, year = ?, month = ?, day = ?, duration_minutes = ROUND((end_ts - ?) / 60.0, 2) WHERE id = ?;",
+                        (new_st2, new_st2_iso, nd, int(nd[:4]), int(nd[5:7]), int(nd[8:10]), new_st2, id2),
                     )
                     buffered_jumps += 1
 

@@ -104,6 +104,8 @@ class LayeredTimelineEngine:
         source_stream: Optional[str],
         patch_data: Dict[str, Any],
         decision_key: Optional[str] = None,
+        reject_reason: Optional[str] = None,
+        reject_note: Optional[str] = None,
     ) -> str:
         """Persists an immutable user decision so future engine runs respect it."""
         dkey = decision_key or compute_decision_key(
@@ -113,13 +115,16 @@ class LayeredTimelineEngine:
             """
             INSERT INTO user_decisions (
                 decision_key, decision_type, date, start_ts, end_ts,
-                target_place_id, target_place_name, source_stream, proposal_action, patch_data_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                target_place_id, target_place_name, source_stream, proposal_action, patch_data_json,
+                reject_reason, reject_note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(decision_key) DO UPDATE SET
                 decision_type = excluded.decision_type,
                 target_place_id = excluded.target_place_id,
                 target_place_name = excluded.target_place_name,
                 patch_data_json = excluded.patch_data_json,
+                reject_reason = COALESCE(excluded.reject_reason, user_decisions.reject_reason),
+                reject_note = COALESCE(excluded.reject_note, user_decisions.reject_note),
                 created_at = CURRENT_TIMESTAMP;
             """,
             (
@@ -133,6 +138,8 @@ class LayeredTimelineEngine:
                 source_stream,
                 action,
                 json.dumps(patch_data),
+                reject_reason,
+                reject_note,
             ),
         )
         return dkey
@@ -180,8 +187,16 @@ class LayeredTimelineEngine:
         takeout_zip: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Executes the complete non-destructive Layer 0 -> Layer 1 -> Layer 2 pipeline."""
+        from pathlib import Path
+        export_dir = Path("pixel10_export")
+        dated_exports = sorted(
+            [p for p in export_dir.glob("Timeline-*.json") if p.name != "Timeline-latest.json"],
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        default_export = str(dated_exports[0]) if dated_exports else "pixel10_export/Timeline-latest.json"
         on_device_path = pixel10_json or os.environ.get(
-            "TIMELINE_ON_DEVICE_JSON", "pixel10_export/Timeline-latest.json"
+            "TIMELINE_ON_DEVICE_JSON", default_export
         )
         takeout_path = takeout_zip or os.environ.get(
             "TIMELINE_TAKEOUT_ZIP", "data/takeout/Takeout.zip"

@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS segments (
     parent_segment_id INTEGER,
     path_points_json TEXT,               -- GeoJSON / Array of coordinates for road-snapped polyline
     has_snapped_path INTEGER DEFAULT 0,
+    path_source TEXT,                    -- 'GMS_TIMELINE_PATH' | 'TAKEOUT_SNAPPED' | 'OSRM_SNAPPED' | 'GREAT_CIRCLE' | 'CHORD_FALLBACK'
     is_unconfirmed INTEGER DEFAULT 0,
     review_rating INTEGER,
     review_photos TEXT,
@@ -174,7 +175,9 @@ CREATE TABLE IF NOT EXISTS fix_proposals (
     engine_version TEXT,
     inference_run_id INTEGER,
     evidence_json TEXT,
-    decision_key TEXT
+    decision_key TEXT,
+    reject_reason TEXT,
+    reject_note TEXT
 );
 
 -- 8. POI Contributor Reviews Table
@@ -397,7 +400,9 @@ CREATE TABLE IF NOT EXISTS photos (
     face_count INTEGER DEFAULT 0,
     is_partner INTEGER DEFAULT 0,
     blur_score REAL,
-    ocr_text TEXT
+    ocr_text TEXT,
+    camera_model TEXT,
+    provenance TEXT
 );
 
 -- 23. Photo Vector Embeddings (CLIP Visual Vector Index)
@@ -469,8 +474,25 @@ CREATE TABLE IF NOT EXISTS user_decisions (
     source_stream TEXT,
     proposal_action TEXT,
     patch_data_json TEXT,
+    reject_reason TEXT,
+    reject_note TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 27. Tiller Financial Transactions (Cross-Modal Visit Corroboration)
+CREATE TABLE IF NOT EXISTS tiller_transactions (
+    transaction_id TEXT PRIMARY KEY,
+    date TEXT NOT NULL,
+    description TEXT,
+    full_description TEXT,
+    normalized_merchant TEXT,
+    category TEXT,
+    amount REAL,
+    account TEXT,
+    institution TEXT,
+    ingested_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_tiller_transactions_date ON tiller_transactions(date);
 
 -- =============================================================================
 -- B-Tree & Partial Performance Indexes (Redundant Prefix/Duplicate Indexes Pruned)

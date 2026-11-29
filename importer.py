@@ -718,11 +718,11 @@ class TimelineFusionImporter:
         print(f"[*] Batch inserting {len(parsed_segments)} unified timeline segments...")
         self.conn.execute("PRAGMA foreign_keys = OFF;")
         if parsed_segments:
-            min_seg_ts = min(float(s['start_ts']) for s in parsed_segments)
-            max_seg_ts = max(float(s['end_ts']) for s in parsed_segments)
+            # Scope deletion strictly to ON_DEVICE_2026 so USER_MANUAL, USER_EDIT,
+            # TAKEOUT_2024, SYNTHETIC_CHRONOLOGY, citibike, plazes, and PIXEL10_EXPORT_*
+            # are never wiped by a full-span timestamp-range DELETE.
             self.conn.execute(
-                "DELETE FROM segments WHERE source = 'ON_DEVICE_2026' OR (start_ts >= ? AND end_ts <= ?);",
-                (min_seg_ts, max_seg_ts),
+                "DELETE FROM segments WHERE source = 'ON_DEVICE_2026';"
             )
         row_max = self.conn.execute("SELECT COALESCE(MAX(id), 0) FROM segments;").fetchone()
         base_id = int(row_max[0]) if row_max and row_max[0] else 0
@@ -853,20 +853,32 @@ class TimelineFusionImporter:
         features = data.get('features', [])
         print(f"    Found {len(features)} review records.")
 
-        # Fetch visited places
+        # Fetch visited places + aliases
         c = self.conn.cursor()
-        c.execute("SELECT place_id, name, latitude, longitude FROM places WHERE latitude IS NOT NULL;")
+        c.execute("SELECT place_id, name, category, latitude, longitude FROM places;")
         places = [dict(r) for r in c.fetchall()]
+        places_by_id: Dict[str, Dict[str, Any]] = {p['place_id']: p for p in places}
+
+        alias_to_canon: Dict[str, str] = {}
+        try:
+            for row in c.execute("SELECT alias_place_id, canonical_place_id FROM place_aliases;"):
+                alias_to_canon[row[0]] = row[1]
+        except Exception:
+            pass
 
         # Pre-index places into spatial hash grid for instant O(1) matching (<0.05s)
         grid_map: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
         for p in places:
             if p['latitude'] is not None and p['longitude'] is not None:
+                if abs(p['latitude']) < 1e-9 and abs(p['longitude']) < 1e-9:
+                    continue
                 cell = (int(round(p['latitude'] * 50)), int(round(p['longitude'] * 50)))
                 grid_map.setdefault(cell, []).append(p)
 
         review_rows = []
         matched_updates = []
+        new_places_to_insert = []
+        inserted_new_pids = set()
         matched_count = 0
 
         for feat in features:
@@ -879,8 +891,15 @@ class TimelineFusionImporter:
 
             r_lat = coords[1] if len(coords) >= 2 else (geo_coords.get('Latitude') or props.get('latitude'))
             r_lng = coords[0] if len(coords) >= 2 else (geo_coords.get('Longitude') or props.get('longitude'))
+            has_nonzero_coords = (
+                r_lat is not None
+                and r_lng is not None
+                and not (abs(float(r_lat)) < 1e-9 and abs(float(r_lng)) < 1e-9)
+            )
 
             p_name = props.get('place_name') or loc.get('Business Name') or loc.get('name') or props.get('name') or ''
+            p_addr = props.get('address') or loc.get('Address') or loc.get('address') or ''
+            p_cat = props.get('category') or ''
             r_date = props.get('date') or rev.get('Time') or rev.get('time') or props.get('Published') or ''
             raw_rating = props.get('rating') if props.get('rating') is not None else (props.get('five_star_rating_published') or rev.get('Star Rating') or rev.get('star_rating'))
             try:
@@ -902,14 +921,28 @@ class TimelineFusionImporter:
             photo_count = props.get('photo_count') or len(photo_urls_list)
             photo_urls_json = json.dumps(photo_urls_list) if photo_urls_list else None
 
-            # Fast candidate lookup: direct place_id or spatial grid (skip residential homes)
+            # Fast candidate lookup: direct place_id -> place_aliases -> upsert new ChIJ -> spatial grid
             matched_pid = None
-            target_place = next((p for p in places if p['place_id'] == r_pid), None) if r_pid else None
+            resolved_pid = alias_to_canon.get(r_pid, r_pid) if r_pid else None
+            target_place = places_by_id.get(resolved_pid) if resolved_pid else None
             if target_place:
                 if target_place.get('category') != 'Home & Residence' and not (target_place.get('name') or '').startswith('Home'):
-                    matched_pid = r_pid
-            elif r_lat is not None and r_lng is not None:
-                cell = (int(round(r_lat * 50)), int(round(r_lng * 50)))
+                    matched_pid = resolved_pid
+            elif resolved_pid and str(resolved_pid).startswith('ChIJ') and has_nonzero_coords:
+                # Upsert reviewed ChIJ place so unvisited reviewed places link cleanly & enter places_fts
+                matched_pid = resolved_pid
+                if resolved_pid not in inserted_new_pids:
+                    inserted_new_pids.add(resolved_pid)
+                    new_places_to_insert.append((
+                        resolved_pid,
+                        p_name or None,
+                        p_addr or None,
+                        p_cat or 'Other / POI',
+                        float(r_lat),
+                        float(r_lng),
+                    ))
+            elif has_nonzero_coords:
+                cell = (int(round(float(r_lat) * 50)), int(round(float(r_lng) * 50)))
                 candidates = list(grid_map.get(cell, []))
                 for dx in (-1, 0, 1):
                     for dy in (-1, 0, 1):
@@ -922,7 +955,7 @@ class TimelineFusionImporter:
                         continue
                     c_lat, c_lng = cand.get('latitude'), cand.get('longitude')
                     if c_lat is not None and c_lng is not None:
-                        d = haversine_km(r_lat, r_lng, c_lat, c_lng)
+                        d = haversine_km(float(r_lat), float(r_lng), c_lat, c_lng)
                         if d < best_d:
                             best_d = d
                             best_cand = cand
@@ -934,15 +967,50 @@ class TimelineFusionImporter:
                 matched_updates.append((
                     r_rating,
                     r_text,
-                    p_name,
+                    p_name or None,
                     photo_urls_json,
                     photo_count,
                     matched_pid
                 ))
 
             review_rows.append((
-                p_name, r_date, r_rating, r_text, r_url, r_lat, r_lng, matched_pid, photo_urls_json, photo_count
+                p_name,
+                r_date,
+                r_rating,
+                r_text,
+                r_url,
+                float(r_lat) if has_nonzero_coords else None,
+                float(r_lng) if has_nonzero_coords else None,
+                matched_pid,
+                photo_urls_json,
+                photo_count,
             ))
+
+        # Upsert any reviewed ChIJ places that weren't yet in places catalog
+        if new_places_to_insert:
+            self.conn.executemany("""
+            INSERT OR IGNORE INTO places (place_id, name, address, category, latitude, longitude, visit_count, source)
+            VALUES (?, ?, ?, ?, ?, ?, 0, 'google_reviews');
+            """, new_places_to_insert)
+
+        # Idempotent reset of places review columns before hydrating
+        self.conn.execute("""
+        UPDATE places
+        SET review_rating = NULL,
+            review_text = NULL,
+            has_review = 0,
+            review_count = 0,
+            review_photos = NULL,
+            review_photo_count = 0
+        WHERE has_review = 1 OR review_count > 0;
+        """)
+
+        # Non-regression guard before replacing poi_reviews
+        existing_rev_cnt = self.conn.execute("SELECT COUNT(*) FROM poi_reviews;").fetchone()[0]
+        if existing_rev_cnt >= 50 and len(review_rows) < int(existing_rev_cnt * 0.80):
+            raise RuntimeError(
+                f"Refusing destructive poi_reviews wipe: parsed {len(review_rows)} vs {existing_rev_cnt} existing (>20% drop)."
+            )
 
         # Insert reviews table
         self.conn.execute("DELETE FROM poi_reviews;")
@@ -957,7 +1025,7 @@ class TimelineFusionImporter:
             UPDATE places
             SET review_rating = ?,
                 review_text = ?,
-                name = COALESCE(name, ?),
+                name = COALESCE(NULLIF(name, ''), ?),
                 has_review = 1,
                 review_photos = COALESCE(?, review_photos),
                 review_photo_count = MAX(COALESCE(review_photo_count, 0), ?),
@@ -965,19 +1033,24 @@ class TimelineFusionImporter:
             WHERE place_id = ?;
             """, matched_updates)
 
-            # Also update segments with review rating
+            # Sync segments with both review_rating and review_photos
             self.conn.execute("""
             UPDATE segments
-            SET review_rating = (SELECT p.review_rating FROM places p WHERE p.place_id = segments.place_id)
+            SET review_rating = (SELECT p.review_rating FROM places p WHERE p.place_id = segments.place_id),
+                review_photos = (SELECT p.review_photos FROM places p WHERE p.place_id = segments.place_id)
             WHERE place_id IS NOT NULL;
             """)
 
         self.conn.commit()
         elapsed = time.time() - t0
-        print(f"[✓] Contributor Reviews imported in {elapsed:.2f}s ({len(features)} reviews, {matched_count} linked to timeline POIs).")
+        print(
+            f"[✓] Contributor Reviews imported in {elapsed:.2f}s "
+            f"({len(features)} reviews, {matched_count} linked to POIs, {len(new_places_to_insert)} new places upserted)."
+        )
         return {
             "total_reviews": len(features),
             "matched_pois": matched_count,
+            "new_places_upserted": len(new_places_to_insert),
             "elapsed_sec": elapsed
         }
 

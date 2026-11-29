@@ -179,8 +179,15 @@ def update_segment(req: Request) -> Response:
                     pid = mint_canonical_chij(lat, lng, seed)
                     c.execute(
                         """
-                        INSERT OR REPLACE INTO places (place_id, name, address, category, latitude, longitude, source, business_status, user_confirmed, visit_count)
-                        VALUES (?, ?, ?, ?, ?, ?, 'USER_EDIT', 'OPERATIONAL', 1, 1);
+                        INSERT INTO places (place_id, name, address, category, latitude, longitude, source, business_status, user_confirmed, visit_count)
+                        VALUES (?, ?, ?, ?, ?, ?, 'USER_EDIT', 'OPERATIONAL', 1, 1)
+                        ON CONFLICT(place_id) DO UPDATE SET
+                            name = excluded.name,
+                            address = COALESCE(excluded.address, places.address),
+                            category = COALESCE(excluded.category, places.category),
+                            latitude = COALESCE(excluded.latitude, places.latitude),
+                            longitude = COALESCE(excluded.longitude, places.longitude),
+                            user_confirmed = 1;
                         """,
                         (pid, p_name, p_addr, cat, lat, lng),
                     )
@@ -194,14 +201,21 @@ def update_segment(req: Request) -> Response:
                         (p_name, p_addr, cat, pid),
                     )
 
+        # Keep date/year/month/day strictly synchronized with updated start_time
+        d_str = st[:10] if (st and len(st) >= 10) else existing["date"]
+        y = int(d_str[:4]) if (d_str and len(d_str) >= 4) else existing["year"]
+        m = int(d_str[5:7]) if (d_str and len(d_str) >= 7) else existing["month"]
+        d = int(d_str[8:10]) if (d_str and len(d_str) >= 10) else existing["day"]
+
         c.execute("""
             UPDATE segments
             SET place_id = ?, place_name = ?, place_address = ?, category = ?, activity_type = ?,
                 start_time = ?, end_time = ?, start_ts = ?, end_ts = ?,
+                date = ?, year = ?, month = ?, day = ?,
                 duration_minutes = ?, distance_meters = ?, latitude = ?, longitude = ?,
                 is_unconfirmed = 0, source = 'USER_EDIT'
             WHERE id = ?;
-        """, (pid, p_name, p_addr, cat, act_type, st, et, sts, ets, dur_m, dist_m, lat, lng, sid))
+        """, (pid, p_name, p_addr, cat, act_type, st, et, sts, ets, d_str, y, m, d, dur_m, dist_m, lat, lng, sid))
 
         recompute_place_aggregates(conn, [old_pid, pid])
 

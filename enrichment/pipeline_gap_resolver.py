@@ -134,12 +134,13 @@ def batch_apply_all_dwell_extensions(db_path: str = DEFAULT_DB) -> int:
 
 
 def linear_consolidate_adjacent_identical_visits(db_path: str = DEFAULT_DB) -> int:
-    """Consolidates adjacent identical visits across the entire database."""
-    conn = sqlite3.connect(db_path, timeout=60.0)
+    """Consolidates adjacent identical visits sharing the same canonical place_id (preserving USER_MANUAL/USER_EDIT)."""
+    from db import get_db_connection
+    conn = get_db_connection(db_path)
     c = conn.cursor()
 
     c.execute("""
-    SELECT id, date, segment_type, place_name, start_time, start_ts, end_time, end_ts, hierarchy_level
+    SELECT id, date, segment_type, place_id, place_name, start_time, start_ts, end_time, end_ts, hierarchy_level, source
     FROM segments
     ORDER BY start_ts ASC;
     """)
@@ -147,23 +148,35 @@ def linear_consolidate_adjacent_identical_visits(db_path: str = DEFAULT_DB) -> i
 
     to_delete = []
     to_update = []
+    relink_children = []
     prev = None
 
     for r in rows:
-        sid, d, stype, pname, st, sts, et, ets, hlevel = r
+        sid, d, stype, pid, pname, st, sts, et, ets, hlevel, src = r
         if prev:
-            p_sid, p_d, p_stype, p_pname, p_st, p_sts, p_et, p_ets, p_hlevel = prev
-            if stype == 'visit' and p_stype == 'visit' and pname and p_pname and pname == p_pname and hlevel == 0 and p_hlevel == 0:
+            p_sid, p_d, p_stype, p_pid, p_pname, p_st, p_sts, p_et, p_ets, p_hlevel, p_src = prev
+            if (
+                stype == 'visit'
+                and p_stype == 'visit'
+                and pid and p_pid and pid == p_pid
+                and hlevel == 0 and p_hlevel == 0
+                and src not in ('USER_MANUAL', 'USER_EDIT')
+                and p_src not in ('USER_MANUAL', 'USER_EDIT')
+            ):
                 if abs(sts - p_ets) <= 120:
                     new_dur = (ets - p_sts) / 60.0
                     to_update.append((et, ets, new_dur, p_sid))
+                    relink_children.append((p_sid, sid))
                     to_delete.append(sid)
-                    prev = (p_sid, p_d, p_stype, p_pname, p_st, p_sts, et, ets, p_hlevel)
+                    prev = (p_sid, p_d, p_stype, p_pid, p_pname, p_st, p_sts, et, ets, p_hlevel, p_src)
                     continue
         prev = r
 
     for et, ets, dur, p_sid in to_update:
         c.execute('UPDATE segments SET end_time = ?, end_ts = ?, duration_minutes = ? WHERE id = ?;', (et, ets, dur, p_sid))
+
+    for p_sid, sid in relink_children:
+        c.execute('UPDATE segments SET parent_segment_id = ? WHERE parent_segment_id = ?;', (p_sid, sid))
 
     for sid in to_delete:
         c.execute('DELETE FROM segments WHERE id = ?;', (sid,))
