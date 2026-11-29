@@ -204,18 +204,23 @@ class TimelineEnrichmentEngine:
                 # 2. If preceding is activity but succeeding is a visit (e.g. Home), extend succeeding backward
                 elif next_seg and next_seg['segment_type'] == 'visit':
                     new_dur = (next_seg['end_ts'] - gap['start_ts']) / 60.0
+                    ns_date = gap['start_time'][:10] if gap['start_time'] else next_seg['date']
+                    ns_y = int(ns_date[:4]) if ns_date else next_seg['year']
+                    ns_m = int(ns_date[5:7]) if ns_date else next_seg['month']
+                    ns_d = int(ns_date[8:10]) if ns_date else next_seg['day']
                     c.execute("""
                     UPDATE segments
-                    SET start_time = ?, start_ts = ?, duration_minutes = ?
+                    SET start_time = ?, start_ts = ?, date = ?, year = ?, month = ?, day = ?, duration_minutes = ?
                     WHERE id = ?;
-                    """, (gap['start_time'], gap['start_ts'], new_dur, next_seg['id']))
+                    """, (gap['start_time'], gap['start_ts'], ns_date, ns_y, ns_m, ns_d, new_dur, next_seg['id']))
                     affected_pids.append(next_seg['place_id'])
 
                 # 3. If both are activities, insert a stationary visit in between
                 else:
-                    g_yr = int(gap['date'][:4]) if gap['date'] else 2026
-                    g_mo = int(gap['date'][5:7]) if gap['date'] else 8
-                    g_day = int(gap['date'][8:10]) if gap['date'] else 20
+                    today = datetime.date.today()
+                    g_yr = int(gap['date'][:4]) if gap['date'] else today.year
+                    g_mo = int(gap['date'][5:7]) if gap['date'] else today.month
+                    g_day = int(gap['date'][8:10]) if gap['date'] else today.day
                     dur_m = (gap['end_ts'] - gap['start_ts']) / 60.0
                     from life_periods import get_date_aware_label
                     label, cat = get_date_aware_label(self.db_path, "Stationary Dwell", gap['prev_lat'], gap['prev_lng'], gap['date'])
@@ -262,9 +267,10 @@ class TimelineEnrichmentEngine:
                     )
                 path_pts = json.dumps(pts_list) if len(pts_list) >= 2 else None
                 has_snapped = 1 if len(pts_list) >= 3 else 0
-                g_yr = int(gap['date'][:4]) if gap['date'] else 2026
-                g_mo = int(gap['date'][5:7]) if gap['date'] else 8
-                g_day = int(gap['date'][8:10]) if gap['date'] else 20
+                today = datetime.date.today()
+                g_yr = int(gap['date'][:4]) if gap['date'] else today.year
+                g_mo = int(gap['date'][5:7]) if gap['date'] else today.month
+                g_day = int(gap['date'][8:10]) if gap['date'] else today.day
 
                 c.execute("""
                 INSERT INTO segments (
@@ -288,9 +294,10 @@ class TimelineEnrichmentEngine:
             c.execute("SELECT * FROM gaps WHERE id = ?;", (gap_id,))
             gap = c.fetchone()
             if gap:
-                g_yr = int(gap['date'][:4]) if gap['date'] else 2026
-                g_mo = int(gap['date'][5:7]) if gap['date'] else 8
-                g_day = int(gap['date'][8:10]) if gap['date'] else 20
+                today = datetime.date.today()
+                g_yr = int(gap['date'][:4]) if gap['date'] else today.year
+                g_mo = int(gap['date'][5:7]) if gap['date'] else today.month
+                g_day = int(gap['date'][8:10]) if gap['date'] else today.day
 
                 c.execute("""
                 SELECT lat, lng, speed_kmh, timestamp
@@ -388,31 +395,21 @@ class TimelineEnrichmentEngine:
                     air_pid = mint_canonical_chij(lat, lng, f"AIRPORT_IATA_{iata or airport_name}")
                 air_city = patch_data.get('city')
                 air_country = patch_data.get('country')
-                f_yr = int(flight_seg['date'][:4]) if flight_seg['date'] else 2026
-                f_mo = int(flight_seg['date'][5:7]) if flight_seg['date'] else 8
-                f_day = int(flight_seg['date'][8:10]) if flight_seg['date'] else 20
-
+                from enrichment.local_timezone import to_local_iso
                 if action == 'INSERT_ORIGIN_AIRPORT':
                     end_ts = flight_seg['start_ts']
                     start_ts = end_ts - 2700.0  # 45 min gate boarding dwell
                     dur_m = 45.0
-                    from enrichment.local_timezone import get_timezone_offset_hours
-                    off1 = get_timezone_offset_hours(flight_seg['latitude'], flight_seg['longitude'], start_ts)
-                    dt_st = datetime.datetime.fromtimestamp(start_ts, tz=datetime.timezone.utc) + datetime.timedelta(hours=off1)
-                    st_iso = dt_st.strftime("%Y-%m-%dT%H:%M:%S") + f"{'+' if off1>=0 else '-'}{abs(int(off1)):02d}:00"
+                    st_iso = to_local_iso(flight_seg['latitude'], flight_seg['longitude'], start_ts, flight_seg['start_time'])
                     et_iso = flight_seg['start_time']
                 else:
                     # INSERT_DESTINATION_AIRPORT: Spliced from flight tail before taxi/transit
                     end_ts = flight_seg['end_ts']
                     start_ts = end_ts - 1800.0  # 30 mins deplaning dwell
                     dur_m = 30.0
-
-                    from enrichment.local_timezone import get_timezone_offset_hours
                     dest_lat = flight_seg['end_lat'] if flight_seg['end_lat'] is not None else lat
                     dest_lng = flight_seg['end_lng'] if flight_seg['end_lng'] is not None else lng
-                    off2 = get_timezone_offset_hours(dest_lat, dest_lng, start_ts)
-                    dt_st = datetime.datetime.fromtimestamp(start_ts, tz=datetime.timezone.utc) + datetime.timedelta(hours=off2)
-                    st_iso = dt_st.strftime("%Y-%m-%dT%H:%M:%S") + f"{'+' if off2>=0 else '-'}{abs(int(off2)):02d}:00"
+                    st_iso = to_local_iso(dest_lat, dest_lng, start_ts, flight_seg['end_time'])
                     et_iso = flight_seg['end_time']
 
                     # Trim flight end time so flight touches down when airport visit begins
@@ -422,6 +419,12 @@ class TimelineEnrichmentEngine:
                     SET end_time = ?, end_ts = ?, duration_minutes = ?
                     WHERE id = ?;
                     """, (st_iso, start_ts, new_flight_dur, flight_id))
+
+                air_date = st_iso[:10] if (st_iso and len(st_iso) >= 10) else flight_seg['date']
+                today = datetime.date.today()
+                f_yr = int(air_date[:4]) if air_date else today.year
+                f_mo = int(air_date[5:7]) if air_date else today.month
+                f_day = int(air_date[8:10]) if air_date else today.day
 
                 c.execute(
                     """
@@ -440,7 +443,7 @@ class TimelineEnrichmentEngine:
                 c.execute("""
                 SELECT id FROM segments
                 WHERE date = ? AND start_ts = ? AND end_ts = ? AND place_name = ?;
-                """, (flight_seg['date'], start_ts, end_ts, full_name))
+                """, (air_date, start_ts, end_ts, full_name))
                 if not c.fetchone():
                     c.execute("""
                     INSERT INTO segments (
@@ -457,7 +460,7 @@ class TimelineEnrichmentEngine:
                     """, (
                         air_pid, full_name, full_name, air_city,
                         st_iso, et_iso, start_ts, end_ts,
-                        dur_m, flight_seg['date'], f_yr, f_mo, f_day, lat, lng
+                        dur_m, air_date, f_yr, f_mo, f_day, lat, lng
                     ))
                     affected_pids.append(air_pid)
 
@@ -468,9 +471,10 @@ class TimelineEnrichmentEngine:
             if gap:
                 mode = patch_data.get('activity_type', 'WALKING')
                 dur_m = (gap['end_ts'] - gap['start_ts']) / 60.0
-                g_yr = int(gap['date'][:4]) if gap['date'] else 2026
-                g_mo = int(gap['date'][5:7]) if gap['date'] else 8
-                g_day = int(gap['date'][8:10]) if gap['date'] else 20
+                today = datetime.date.today()
+                g_yr = int(gap['date'][:4]) if gap['date'] else today.year
+                g_mo = int(gap['date'][5:7]) if gap['date'] else today.month
+                g_day = int(gap['date'][8:10]) if gap['date'] else today.day
                 c.execute("""
                 INSERT INTO segments (
                     segment_type, activity_type, start_time, end_time, start_ts, end_ts,
@@ -488,7 +492,7 @@ class TimelineEnrichmentEngine:
                 ))
                 c.execute("UPDATE gaps SET status = 'RESOLVED' WHERE id = ?;", (gap_id,))
 
-        elif action in ('CARVE_PHOTO_VERIFIED_VISIT', 'INSERT_PHOTO_VERIFIED_VISIT', 'RESTORE_REVIEWED_VISIT', 'RESTORE_PLAZES_CHECKIN'):
+        elif action in ('CARVE_PHOTO_VERIFIED_VISIT', 'INSERT_PHOTO_VERIFIED_VISIT', 'RESTORE_REVIEWED_VISIT', 'RESTORE_PLAZES_CHECKIN', 'RESTORE_ARCHIVE_VISIT'):
             st_ts = float(patch_data.get('start_ts') or 0.0)
             et_ts = float(patch_data.get('end_ts') or (st_ts + 1800.0))
             st_iso = patch_data.get('start_time') or f"{prop['date']}T12:00:00Z"
@@ -643,8 +647,13 @@ class TimelineEnrichmentEngine:
         conn.close()
         return True
 
-    def reject_fix_proposal(self, proposal_id: int) -> bool:
-        """Rejects a proposed fix without modifying baseline data and records user_decision."""
+    def reject_fix_proposal(
+        self,
+        proposal_id: int,
+        reject_reason: Optional[str] = None,
+        reject_note: Optional[str] = None,
+    ) -> bool:
+        """Rejects a proposed fix without modifying baseline data and records user_decision with optional feedback."""
         conn = get_db_connection(self.db_path)
         try:
             c = conn.cursor()
@@ -667,14 +676,21 @@ class TimelineEnrichmentEngine:
                         source_stream=prop["source"],
                         patch_data=patch_data,
                         decision_key=prop["decision_key"] if "decision_key" in prop.keys() else None,
+                        reject_reason=reject_reason,
+                        reject_note=reject_note,
                     )
                 except Exception:
                     pass
-            c.execute("""
-            UPDATE fix_proposals
-            SET status = 'REJECTED'
-            WHERE id = ?;
-            """, (proposal_id,))
+            c.execute(
+                """
+                UPDATE fix_proposals
+                SET status = 'REJECTED',
+                    reject_reason = COALESCE(?, reject_reason),
+                    reject_note = COALESCE(?, reject_note)
+                WHERE id = ?;
+                """,
+                (reject_reason, reject_note, proposal_id),
+            )
             conn.commit()
             return True
         finally:

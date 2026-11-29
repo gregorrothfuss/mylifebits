@@ -6,15 +6,16 @@ from typing import Any, Dict, Set
 
 from breadcrumbs import haversine_distance
 from db import get_db_connection
+from enrichment.local_timezone import to_local_iso
 from enrichment.passes.common import ENGINE_VERSION
 
 
 def purge_heuristic_gap_guesses(engine: Any) -> Dict[str, int]:
     """
-    Removes synthetic gap-plugging, relabeled SYNTHETIC_LIFE routines, and legacy
-    UTC-Z mutated rows from `raw_source_segments` and `segments` so the active
-    timeline is built strictly from authentic local-timezone source exports and
-    verified user-accepted fixes.
+    Removes strictly uncorroborated synthetic gap-plugging guesses from `segments`
+    while preserving Layer 0 (`raw_source_segments` is strictly immutable),
+    `SYNTHETIC_CHRONOLOGY`, UTC-Z authentic exports (`TAKEOUT_2024`, UK/UTC-0 visits),
+    and all user-edited/manual segments.
     """
     conn = get_db_connection(engine.db_path)
     try:
@@ -23,23 +24,14 @@ def purge_heuristic_gap_guesses(engine: Any) -> Dict[str, int]:
             conn, "layer1_purge_heuristic_guesses", {"db_path": engine.db_path}
         )
 
+        # Layer 0 (raw_source_segments) is strictly immutable — never DELETE from it.
+        purged_l0 = 0
+
         c.execute("PRAGMA foreign_keys = OFF;")
         c.execute(
             """
-            DELETE FROM raw_source_segments
-            WHERE start_time LIKE '%Z'
-               OR source_stream IN ('SYNTHETIC_LIFE', 'SYNTHETIC_GAP_HEAL', 'cleaned_walk', 'interpolated')
-               OR source_stream LIKE 'SYNTHETIC%';
-            """
-        )
-        purged_l0 = int(c.rowcount or 0)
-
-        c.execute(
-            """
             DELETE FROM segments
-            WHERE start_time LIKE '%Z'
-               OR source IN ('SYNTHETIC_LIFE', 'SYNTHETIC_GAP_HEAL', 'cleaned_walk', 'interpolated')
-               OR source LIKE 'SYNTHETIC%'
+            WHERE source IN ('SYNTHETIC_LIFE', 'SYNTHETIC_GAP_HEAL', 'cleaned_walk', 'interpolated')
                OR source LIKE 'qg_cat_%';
             """
         )
@@ -128,7 +120,8 @@ def restore_missing_and_swallowed_authentic_visits(engine: Any) -> Dict[str, int
               AND source_stream IN ('ON_DEVICE_2026', 'TAKEOUT_2024')
               AND place_id IS NOT NULL
             ORDER BY CASE WHEN source_stream = 'ON_DEVICE_2026' THEN 0 ELSE 1 END,
-                     start_ts ASC;
+                     start_ts ASC,
+                     COALESCE(hierarchy_level, 0) ASC;
             """
         )
         l0_visits = [dict(r) for r in c.fetchall()]
@@ -164,6 +157,67 @@ def restore_missing_and_swallowed_authentic_visits(engine: Any) -> Dict[str, int
                 (pid, et_ts + 300, st_ts - 300),
             )
             if c.fetchone():
+                continue
+
+            if (lv["hierarchy_level"] or 0) >= 1:
+                parent_id = None
+                c.execute(
+                    """
+                    SELECT id FROM segments
+                    WHERE hierarchy_level = 0 AND segment_type = 'visit'
+                      AND start_ts <= ? AND end_ts >= ?
+                    ORDER BY (end_ts - start_ts) ASC
+                    LIMIT 1;
+                    """,
+                    (st_ts + 300, et_ts - 300),
+                )
+                prow = c.fetchone()
+                if prow:
+                    parent_id = prow["id"]
+                c.execute(
+                    """
+                    INSERT INTO segments (
+                        segment_type, start_time, end_time, start_ts, end_ts,
+                        duration_minutes, date, year, month, day,
+                        latitude, longitude, place_id, place_name, place_address,
+                        semantic_type, category, city, probability, hierarchy_level,
+                        parent_segment_id, source, engine_version, inference_run_id, source_key
+                    ) VALUES (
+                        'visit', ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?
+                    );
+                    """,
+                    (
+                        lv["start_time"],
+                        lv["end_time"],
+                        st_ts,
+                        et_ts,
+                        lv["duration_minutes"],
+                        lv["date"],
+                        lv["year"],
+                        lv["month"],
+                        lv["day"],
+                        lat,
+                        lng,
+                        pid,
+                        pname,
+                        paddr,
+                        sem_type,
+                        pcat,
+                        pcity,
+                        lv["probability"] or 1.0,
+                        lv["hierarchy_level"],
+                        parent_id,
+                        lv["source_stream"],
+                        ENGINE_VERSION,
+                        run_id,
+                        lv["source_key"],
+                    ),
+                )
+                inserted_visits += 1
                 continue
 
             c.execute(
@@ -238,7 +292,7 @@ def restore_missing_and_swallowed_authentic_visits(engine: Any) -> Dict[str, int
                         or "hôtel" in ov_name
                         or ov["category"] in ("Home & Residence", "Work & Office", "Hotels & Lodging")
                     )
-                    if is_ov_anchor:
+                    if is_ov_anchor and ov.get("source") not in ("USER_MANUAL", "USER_EDIT"):
                         if abs(ov["start_ts"] - st_ts) <= 600 and abs(ov["end_ts"] - et_ts) <= 600:
                             c.execute(
                                 """
@@ -279,147 +333,112 @@ def restore_missing_and_swallowed_authentic_visits(engine: Any) -> Dict[str, int
                                 )
                                 else 1.0
                             )
-                            if dist_anchor_km > 50.0:
-                                c.execute(
-                                    """
-                                    UPDATE segments
-                                    SET start_time = ?, end_time = ?, start_ts = ?, end_ts = ?,
-                                        duration_minutes = ?, date = ?, year = ?, month = ?, day = ?,
-                                        latitude = ?, longitude = ?, place_id = ?, place_name = ?,
-                                        place_address = ?, semantic_type = ?, category = ?, city = ?,
-                                        source = ?, engine_version = ?, inference_run_id = ?, source_key = ?
-                                    WHERE id = ?;
-                                    """,
-                                    (
-                                        lv["start_time"],
-                                        lv["end_time"],
-                                        st_ts,
-                                        et_ts,
-                                        lv["duration_minutes"],
-                                        lv["date"],
-                                        lv["year"],
-                                        lv["month"],
-                                        lv["day"],
-                                        lat,
-                                        lng,
-                                        pid,
-                                        pname,
-                                        paddr,
-                                        sem_type,
-                                        pcat,
-                                        pcity,
-                                        lv["source_stream"],
-                                        ENGINE_VERSION,
-                                        run_id,
-                                        lv["source_key"],
-                                        ov["id"],
-                                    ),
-                                )
-                                unswallowed_visits += 1
-                            else:
-                                buf_sec = max(60.0, min(1800.0, round(dist_anchor_km * 120.0)))
-                                left_et_ts = max(float(ov["start_ts"]) + 60.0, st_ts - buf_sec)
-                                right_st_ts = min(float(ov["end_ts"]) - 60.0, et_ts + buf_sec)
-                                left_dur = round((left_et_ts - float(ov["start_ts"])) / 60.0, 2)
-                                right_dur = round((float(ov["end_ts"]) - right_st_ts) / 60.0, 2)
-                                c.execute(
-                                    """
-                                    UPDATE segments
-                                    SET end_time = ?, end_ts = ?, duration_minutes = ?,
-                                        engine_version = ?, inference_run_id = ?
-                                    WHERE id = ?;
-                                    """,
-                                    (
-                                        lv["start_time"],
-                                        left_et_ts,
-                                        left_dur,
-                                        ENGINE_VERSION,
-                                        run_id,
-                                        ov["id"],
-                                    ),
-                                )
-                                c.execute(
-                                    """
-                                    INSERT INTO segments (
-                                        segment_type, start_time, end_time, start_ts, end_ts,
-                                        duration_minutes, date, year, month, day,
-                                        latitude, longitude, place_id, place_name, place_address,
-                                        semantic_type, category, city, probability, hierarchy_level,
-                                        source, engine_version, inference_run_id, source_key
-                                    ) VALUES (
-                                        'visit', ?, ?, ?, ?,
-                                        ?, ?, ?, ?, ?,
-                                        ?, ?, ?, ?, ?,
-                                        ?, ?, ?, 1.0, 0,
-                                        ?, ?, ?, ?
-                                    );
-                                    """,
-                                    (
-                                        lv["start_time"],
-                                        lv["end_time"],
-                                        st_ts,
-                                        et_ts,
-                                        lv["duration_minutes"],
-                                        lv["date"],
-                                        lv["year"],
-                                        lv["month"],
-                                        lv["day"],
-                                        lat,
-                                        lng,
-                                        pid,
-                                        pname,
-                                        paddr,
-                                        sem_type,
-                                        pcat,
-                                        pcity,
-                                        lv["source_stream"],
-                                        ENGINE_VERSION,
-                                        run_id,
-                                        lv["source_key"],
-                                    ),
-                                )
-                                r_date = lv["end_time"][:10]
-                                c.execute(
-                                    """
-                                    INSERT INTO segments (
-                                        segment_type, start_time, end_time, start_ts, end_ts,
-                                        duration_minutes, date, year, month, day,
-                                        latitude, longitude, place_id, place_name, place_address,
-                                        semantic_type, category, city, probability, hierarchy_level,
-                                        source, engine_version, inference_run_id
-                                    ) VALUES (
-                                        'visit', ?, ?, ?, ?,
-                                        ?, ?, ?, ?, ?,
-                                        ?, ?, ?, ?, (SELECT address FROM places WHERE place_id = ?),
-                                        ?, ?, (SELECT city FROM places WHERE place_id = ?), 1.0, 0,
-                                        ?, ?, ?
-                                    );
-                                    """,
-                                    (
-                                        lv["end_time"],
-                                        ov["end_time"],
-                                        right_st_ts,
-                                        ov["end_ts"],
-                                        right_dur,
-                                        r_date,
-                                        int(r_date[:4]),
-                                        int(r_date[5:7]),
-                                        int(r_date[8:10]),
-                                        ov["latitude"],
-                                        ov["longitude"],
-                                        ov["place_id"],
-                                        ov["place_name"],
-                                        ov["place_id"],
-                                        ov["semantic_type"],
-                                        ov["category"],
-                                        ov["place_id"],
-                                        ov["source"],
-                                        ENGINE_VERSION,
-                                        run_id,
-                                    ),
-                                )
-                                unswallowed_visits += 1
-                                split_stays += 1
+                            # Always split cleanly around the inner visit (never overwrite a multi-day stay in-place)
+                            buf_sec = max(60.0, min(1800.0, round(dist_anchor_km * 120.0)))
+                            left_et_ts = max(float(ov["start_ts"]) + 60.0, st_ts - buf_sec)
+                            right_st_ts = min(float(ov["end_ts"]) - 60.0, et_ts + buf_sec)
+                            left_dur = round((left_et_ts - float(ov["start_ts"])) / 60.0, 2)
+                            right_dur = round((float(ov["end_ts"]) - right_st_ts) / 60.0, 2)
+                            left_et_iso = to_local_iso(ov_lat, ov_lng, left_et_ts, lv["start_time"])
+                            right_st_iso = to_local_iso(ov_lat, ov_lng, right_st_ts, lv["end_time"])
+                            c.execute(
+                                """
+                                UPDATE segments
+                                SET end_time = ?, end_ts = ?, duration_minutes = ?,
+                                    engine_version = ?, inference_run_id = ?
+                                WHERE id = ?;
+                                """,
+                                (
+                                    left_et_iso,
+                                    left_et_ts,
+                                    left_dur,
+                                    ENGINE_VERSION,
+                                    run_id,
+                                    ov["id"],
+                                ),
+                            )
+                            c.execute(
+                                """
+                                INSERT INTO segments (
+                                    segment_type, start_time, end_time, start_ts, end_ts,
+                                    duration_minutes, date, year, month, day,
+                                    latitude, longitude, place_id, place_name, place_address,
+                                    semantic_type, category, city, probability, hierarchy_level,
+                                    source, engine_version, inference_run_id, source_key
+                                ) VALUES (
+                                    'visit', ?, ?, ?, ?,
+                                    ?, ?, ?, ?, ?,
+                                    ?, ?, ?, ?, ?,
+                                    ?, ?, ?, 1.0, 0,
+                                    ?, ?, ?, ?
+                                );
+                                """,
+                                (
+                                    lv["start_time"],
+                                    lv["end_time"],
+                                    st_ts,
+                                    et_ts,
+                                    lv["duration_minutes"],
+                                    lv["date"],
+                                    lv["year"],
+                                    lv["month"],
+                                    lv["day"],
+                                    lat,
+                                    lng,
+                                    pid,
+                                    pname,
+                                    paddr,
+                                    sem_type,
+                                    pcat,
+                                    pcity,
+                                    lv["source_stream"],
+                                    ENGINE_VERSION,
+                                    run_id,
+                                    lv["source_key"],
+                                ),
+                            )
+                            r_date = right_st_iso[:10]
+                            c.execute(
+                                """
+                                INSERT INTO segments (
+                                    segment_type, start_time, end_time, start_ts, end_ts,
+                                    duration_minutes, date, year, month, day,
+                                    latitude, longitude, place_id, place_name, place_address,
+                                    semantic_type, category, city, probability, hierarchy_level,
+                                    source, engine_version, inference_run_id
+                                ) VALUES (
+                                    'visit', ?, ?, ?, ?,
+                                    ?, ?, ?, ?, ?,
+                                    ?, ?, ?, ?, (SELECT address FROM places WHERE place_id = ?),
+                                    ?, ?, (SELECT city FROM places WHERE place_id = ?), 1.0, 0,
+                                    ?, ?, ?
+                                );
+                                """,
+                                (
+                                    right_st_iso,
+                                    ov["end_time"],
+                                    right_st_ts,
+                                    ov["end_ts"],
+                                    right_dur,
+                                    r_date,
+                                    int(r_date[:4]),
+                                    int(r_date[5:7]),
+                                    int(r_date[8:10]),
+                                    ov["latitude"],
+                                    ov["longitude"],
+                                    ov["place_id"],
+                                    ov["place_name"],
+                                    ov["place_id"],
+                                    ov["semantic_type"],
+                                    ov["category"],
+                                    ov["place_id"],
+                                    ov["source"],
+                                    ENGINE_VERSION,
+                                    run_id,
+                                ),
+                            )
+                            unswallowed_visits += 1
+                            split_stays += 1
 
         c.execute(
             """
@@ -428,7 +447,8 @@ def restore_missing_and_swallowed_authentic_visits(engine: Any) -> Dict[str, int
             WHERE segment_type = 'activity'
               AND source_stream IN ('ON_DEVICE_2026', 'TAKEOUT_2024')
             ORDER BY CASE WHEN source_stream = 'ON_DEVICE_2026' THEN 0 ELSE 1 END,
-                     start_ts ASC;
+                     start_ts ASC,
+                     COALESCE(hierarchy_level, 0) ASC;
             """
         )
         l0_acts = [dict(r) for r in c.fetchall()]
@@ -492,6 +512,27 @@ def restore_missing_and_swallowed_authentic_visits(engine: Any) -> Dict[str, int
                     ),
                 )
                 inserted_activities += 1
+
+        # Link any unlinked child visits (hierarchy_level >= 1) to their tightest enclosing parent visit
+        c.execute(
+            """
+            UPDATE segments
+            SET parent_segment_id = (
+                SELECT p.id
+                FROM segments p
+                WHERE p.hierarchy_level = 0
+                  AND p.segment_type = 'visit'
+                  AND p.id != segments.id
+                  AND p.start_ts <= segments.start_ts + 300
+                  AND p.end_ts >= segments.end_ts - 300
+                ORDER BY (p.end_ts - p.start_ts) ASC
+                LIMIT 1
+            )
+            WHERE segment_type = 'visit'
+              AND hierarchy_level >= 1
+              AND parent_segment_id IS NULL;
+            """
+        )
 
         conn.commit()
         out = {
